@@ -4013,10 +4013,11 @@ mod tests {
 
     impl GraphicsPipelineHandler for TappingHandler {
         fn on_avc420(&mut self, surface_id: u16, stream: &Avc420BitmapStream<'_>) {
-            self.streams
-                .lock()
-                .expect("streams lock")
-                .push((surface_id, stream.rectangles.clone(), stream.data.to_vec()));
+            self.streams.lock().expect("streams lock").push((
+                surface_id,
+                stream.rectangles.clone(),
+                stream.data.to_vec(),
+            ));
         }
     }
 
@@ -4035,6 +4036,14 @@ mod tests {
             right: 16,
             bottom: 16,
         };
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 3,
+                width: 16,
+                height: 16,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .expect("create surface");
         client
             .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
                 surface_id: 3,
