@@ -2661,11 +2661,9 @@ impl ConfigBuilder {
             })
         };
 
-        // Bulk compression is enabled by default. We default to MPPC 64K (RDP5) rather than the
-        // richer XCRUSH (RDP6.1) because it is the most universally supported and lowest-state
-        // codec, and FastPath decompression is the only fully wired path.
-        // FIXME: bump the default to RDP6.1 (XCRUSH) once slow-path bulk decompression is wired
-        // (see ironrdp-session x224 path); until then a stateful codec risks silent corruption.
+        // Bulk compression is enabled by default, as MPPC 64K (RDP5): the most widely supported
+        // codec. Both fast-path and slow-path decompress, so callers may ask for XCRUSH (RDP6.1)
+        // with `with_compression_type`.
         let compression_type = if self.compression_enabled.unwrap_or(true) {
             Some(
                 self.compression_type
