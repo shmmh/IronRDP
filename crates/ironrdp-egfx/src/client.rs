@@ -514,6 +514,10 @@ pub struct GraphicsPipelineClient {
     cache_import_attempted: bool,
     /// Keys of the last `CacheImportOffer`, in offer order, until its reply arrives.
     offered_cache_keys: Option<Vec<u64>>,
+    /// Codecs the server used on this channel, in first-use order.
+    codecs_seen: Vec<Codec1Type>,
+    /// How many of `codecs_seen` [`Self::take_new_codecs`] already returned.
+    codecs_reported: usize,
 }
 
 impl GraphicsPipelineClient {
@@ -551,6 +555,8 @@ impl GraphicsPipelineClient {
             persistent_cache: None,
             cache_import_attempted: false,
             offered_cache_keys: None,
+            codecs_seen: Vec::new(),
+            codecs_reported: 0,
         }
     }
 
@@ -605,6 +611,16 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn negotiated_capabilities(&self) -> Option<&CapabilitySet> {
         self.negotiated_caps.as_ref()
+    }
+
+    /// Codecs the server used for the first time since the last call, in first-use order.
+    ///
+    /// Lets an embedder report what was actually negotiated (AVC444 versus AVC420, say),
+    /// which the capability set alone does not tell.
+    pub fn take_new_codecs(&mut self) -> Vec<Codec1Type> {
+        let new = self.codecs_seen[self.codecs_reported..].to_vec();
+        self.codecs_reported = self.codecs_seen.len();
+        new
     }
 
     /// Request an in-channel protocol reset with the negotiated capabilities.
@@ -1197,6 +1213,9 @@ impl GraphicsPipelineClient {
             );
         }
 
+        if !self.codecs_seen.contains(&pdu.codec_id) {
+            self.codecs_seen.push(pdu.codec_id);
+        }
         let result = match pdu.codec_id {
             Codec1Type::Avc420 => self.decode_avc420(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::ClearCodec => {
