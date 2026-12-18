@@ -1845,11 +1845,14 @@ impl ConfigBuilder {
     /// Set the public RDP audio redirection mode.
     ///
     /// `PlayOnServer` sets `INFO_REMOTECONSOLEAUDIO` and `INFO_NOAUDIOPLAYBACK`;
-    /// `Disabled` sets only `INFO_NOAUDIOPLAYBACK`.
-    #[cfg(feature = "sound")]
+    /// `Disabled` sets only `INFO_NOAUDIOPLAYBACK`. Without the `sound` feature only the flags
+    /// change: an embedder may register its own RDPSND channel.
     #[must_use]
     pub fn with_audio_mode(mut self, mode: ironrdp_cfg::AudioMode) -> Self {
-        self.channels.sound = matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient);
+        #[cfg(feature = "sound")]
+        {
+            self.channels.sound = matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient);
+        }
         self.enable_audio_playback = Some(matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient));
         self.audio_playback_mode = Some(audio_playback_mode(mode));
         self.properties.set_audio_mode(mode);
