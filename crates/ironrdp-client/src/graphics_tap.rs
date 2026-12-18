@@ -8,9 +8,7 @@ use core::fmt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ironrdp_egfx::client::{
-    BitmapUpdate, CodecCapabilities, GraphicsPipelineHandler, Surface, default_capabilities,
-};
+use ironrdp_egfx::client::{BitmapUpdate, CodecCapabilities, GraphicsPipelineHandler, Surface, default_capabilities};
 use ironrdp_egfx::pdu::{
     Avc420BitmapStream, CacheImportReplyPdu, CacheToSurfacePdu, CapabilitySet, Codec1Type, EvictCacheEntryPdu,
     SolidFillPdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
@@ -21,13 +19,28 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphicsTapEvent {
     /// The negotiated capability set; `avc420` says whether H.264 frames can come at all.
-    CapabilitiesConfirmed { avc420: bool },
+    CapabilitiesConfirmed {
+        avc420: bool,
+    },
     /// The output was reset to this size; surfaces and streams start over.
-    ResetGraphics { width: u32, height: u32 },
-    SurfaceCreated { surface_id: u16, width: u16, height: u16 },
-    SurfaceDeleted { surface_id: u16 },
+    ResetGraphics {
+        width: u32,
+        height: u32,
+    },
+    SurfaceCreated {
+        surface_id: u16,
+        width: u16,
+        height: u16,
+    },
+    SurfaceDeleted {
+        surface_id: u16,
+    },
     /// The surface is shown with its top-left corner at this output position.
-    SurfaceMapped { surface_id: u16, x: u32, y: u32 },
+    SurfaceMapped {
+        surface_id: u16,
+        x: u32,
+        y: u32,
+    },
     /// One AVC420 update: the H.264 access unit (Annex B) and the areas it updates.
     Avc420 {
         surface_id: u16,
@@ -35,8 +48,13 @@ pub enum GraphicsTapEvent {
         data: Vec<u8>,
     },
     /// Pixels changed by anything other than AVC420.
-    Painted { surface_id: u16, area: ExclusiveRectangle },
-    FrameComplete { frame_id: u32 },
+    Painted {
+        surface_id: u16,
+        area: ExclusiveRectangle,
+    },
+    FrameComplete {
+        frame_id: u32,
+    },
 }
 
 /// Receives [`GraphicsTapEvent`]s on the session's thread; must return quickly.
@@ -101,7 +119,11 @@ impl TapHandler {
 
     /// The whole surface, for changes of unknown extent.
     fn whole_surface(&self, surface_id: u16) -> ExclusiveRectangle {
-        let (right, bottom) = self.surface_sizes.get(&surface_id).copied().unwrap_or((u16::MAX, u16::MAX));
+        let (right, bottom) = self
+            .surface_sizes
+            .get(&surface_id)
+            .copied()
+            .unwrap_or((u16::MAX, u16::MAX));
         ExclusiveRectangle {
             left: 0,
             top: 0,
@@ -258,8 +280,14 @@ mod tests {
     #[test]
     fn without_avc444_only_v8_1_offers_h264() {
         let caps = advertised_capabilities(false);
-        assert!(caps.iter().all(|cap| !CodecCapabilities::from_capability_set(cap).avc444));
-        assert!(caps.iter().any(|cap| CodecCapabilities::from_capability_set(cap).avc420));
+        assert!(
+            caps.iter()
+                .all(|cap| !CodecCapabilities::from_capability_set(cap).avc444)
+        );
+        assert!(
+            caps.iter()
+                .any(|cap| CodecCapabilities::from_capability_set(cap).avc420)
+        );
         assert_eq!(advertised_capabilities(true), default_capabilities());
     }
 

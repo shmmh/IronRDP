@@ -2501,7 +2501,8 @@ fn build_connector(
     // the H.264 decoder starts, and AVC444 only when it returns YUV planes (and the config
     // allows it). The decoder starts during the connection sequence and is awaited when the
     // graphics channel opens, so a slow start does not delay connecting.
-    let egfx_handler = crate::graphics_tap::TapHandler::new(config.channels.graphics_tap.clone(), config.channels.avc444);
+    let egfx_handler =
+        crate::graphics_tap::TapHandler::new(config.channels.graphics_tap.clone(), config.channels.avc444);
 
     let h264_decoders = config
         .channels
