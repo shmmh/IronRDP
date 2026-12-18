@@ -327,7 +327,7 @@ impl GatewayHttpAuth {
     }
 
     /// Consume a subsequent `WWW-Authenticate` challenge and produce the next step.
-    pub(crate) fn step_www_authenticate<'a, I>(&mut self, challenges: I) -> Result<AuthStep, Error>
+    pub fn step_www_authenticate<'a, I>(&mut self, challenges: I) -> Result<AuthStep, Error>
     where
         I: IntoIterator<Item = &'a str>,
     {
@@ -383,7 +383,7 @@ impl GatewayHttpAuth {
     ///
     /// Missing tokens are accepted: NTLM upgrades typically omit them, and some
     /// Negotiate servers do not send an AP-REP. A present token must complete SSPI.
-    pub(crate) fn finish_www_authenticate<'a, I>(&mut self, challenges: I) -> Result<(), Error>
+    pub fn finish_www_authenticate<'a, I>(&mut self, challenges: I) -> Result<(), Error>
     where
         I: IntoIterator<Item = &'a str>,
     {
