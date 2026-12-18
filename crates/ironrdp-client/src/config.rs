@@ -1876,6 +1876,14 @@ impl ConfigBuilder {
         self
     }
 
+    /// Share a microphone mute switch; setting it sends silence instead of the captured audio.
+    #[cfg(feature = "sound")]
+    #[must_use]
+    pub fn with_audio_input_mute(mut self, mute: ironrdp_rdpsnd_native::capture::CaptureMute) -> Self {
+        self.channels.audio.input_mute = mute;
+        self
+    }
+
     /// Set the audio kept buffered ahead of the output device (100 ms by default).
     ///
     /// Higher values ride out more network jitter at the cost of audio delay.

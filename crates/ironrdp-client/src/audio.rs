@@ -16,7 +16,7 @@ use ironrdp_dvc::{DrdynvcClient, DvcChannelListener, DvcClientProcessor};
 use ironrdp_pdu::pdu_other_err;
 use ironrdp_rdpsnd::client::{Clock, DVC_CHANNEL_NAME, LOSSY_DVC_CHANNEL_NAME, RdpsndClientHandler, RdpsndDvcState};
 use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, QualityMode, VolumePdu};
-use ironrdp_rdpsnd_native::capture::CaptureConfig;
+use ironrdp_rdpsnd_native::capture::{CaptureConfig, CaptureMute};
 use ironrdp_rdpsnd_native::cpal::{PlaybackConfig, RdpsndBackend};
 pub use ironrdp_rdpsnd_native::{AudioDeviceInfo, Direction, list_devices};
 use ironrdp_rdpsnd_native::{DeviceSelector, RdpeaiCaptureBackend};
@@ -39,6 +39,8 @@ pub struct AudioConfig {
     pub output_device: Option<String>,
     /// Input device: a device ID or (part of) a device name. `None` follows the system default.
     pub input_device: Option<String>,
+    /// Mutes the microphone while the session runs.
+    pub input_mute: CaptureMute,
     /// Audio kept buffered ahead of the output device. `None` uses the backend default (100 ms).
     pub latency: Option<Duration>,
 }
@@ -61,6 +63,7 @@ impl AudioConfig {
                 .input_device
                 .as_deref()
                 .map_or(DeviceSelector::Default, DeviceSelector::parse),
+            mute: self.input_mute.clone(),
         }
     }
 }

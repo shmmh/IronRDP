@@ -40,7 +40,31 @@ const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
 pub struct CaptureConfig {
     /// Input device.
     pub device: DeviceSelector,
+    /// While set, silence is sent in place of the captured samples.
+    pub mute: CaptureMute,
 }
+
+/// A mute switch shared with the capture thread; clones control the same switch.
+#[derive(Debug, Clone, Default)]
+pub struct CaptureMute(Arc<AtomicBool>);
+
+impl CaptureMute {
+    pub fn set(&self, muted: bool) {
+        self.0.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for CaptureMute {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CaptureMute {}
 
 /// CPAL-backed MS-RDPEAI capture handler.
 ///
@@ -136,6 +160,7 @@ impl RdpeaiCaptureBackend {
         }
 
         let selector = self.config.device.clone();
+        let mute = self.config.mute.clone();
         let config = StreamConfig {
             channels: format.n_channels,
             sample_rate: format.n_samples_per_sec,
@@ -153,6 +178,7 @@ impl RdpeaiCaptureBackend {
             run_capture(
                 &selector,
                 &config,
+                &mute,
                 &sink_state,
                 &stream_ended,
                 &stop_requested,
@@ -445,6 +471,7 @@ pub fn take_capture_packets(buffer: &mut Vec<u8>, packet_size: usize) -> Vec<Vec
 fn run_capture(
     selector: &DeviceSelector,
     config: &StreamConfig,
+    mute: &CaptureMute,
     sink_state: &Arc<Mutex<Option<SinkState>>>,
     ended: &Arc<AtomicBool>,
     stop_requested: &CaptureStopSignal,
@@ -457,7 +484,7 @@ fn run_capture(
         let opened = device::open_device(selector, Direction::Input)
             .ok_or_else(|| format!("audio input device {selector} not found"))
             .and_then(|device| {
-                let stream = build_input_stream(&device, config, sink_state, &device_lost, stop_requested)?;
+                let stream = build_input_stream(&device, config, mute, sink_state, &device_lost, stop_requested)?;
                 stream
                     .play()
                     .map_err(|error| format!("could not start the audio input stream: {error}"))?;
@@ -512,6 +539,7 @@ fn f32_to_i16(sample: f32) -> i16 {
 fn build_input_stream(
     device: &cpal::Device,
     config: &StreamConfig,
+    mute: &CaptureMute,
     sink_state: &Arc<Mutex<Option<SinkState>>>,
     device_lost: &Arc<AtomicBool>,
     stop_requested: &CaptureStopSignal,
@@ -535,7 +563,8 @@ fn build_input_stream(
         {
             let sink_state = Arc::clone(sink_state);
             let stop_requested = stop_requested.clone();
-            move |data: &[i16], _| push_samples(&sink_state, data.iter().copied(), &stop_requested)
+            let mute = mute.clone();
+            move |data: &[i16], _| push_samples(&sink_state, &mute, data.iter().copied(), &stop_requested)
         },
         err_fn.clone(),
         None,
@@ -547,11 +576,17 @@ fn build_input_stream(
             debug!(%i16_error, "I16 input stream unsupported; trying F32");
             let sink_state = Arc::clone(sink_state);
             let stop_requested = stop_requested.clone();
+            let mute = mute.clone();
             device
                 .build_input_stream(
                     config,
                     move |data: &[f32], _| {
-                        push_samples(&sink_state, data.iter().copied().map(f32_to_i16), &stop_requested)
+                        push_samples(
+                            &sink_state,
+                            &mute,
+                            data.iter().copied().map(f32_to_i16),
+                            &stop_requested,
+                        )
                     },
                     err_fn,
                     None,
@@ -565,6 +600,7 @@ fn build_input_stream(
 
 fn push_samples(
     sink_state: &Arc<Mutex<Option<SinkState>>>,
+    mute: &CaptureMute,
     samples: impl ExactSizeIterator<Item = i16>,
     stop_requested: &CaptureStopSignal,
 ) {
@@ -587,7 +623,10 @@ fn push_samples(
         return;
     };
     state.buffer.reserve(samples.len().saturating_mul(2));
+    // Muted capture keeps the stream and its timing, so the server sees silence, not a gap.
+    let muted = mute.is_muted();
     for sample in samples {
+        let sample = if muted { 0 } else { sample };
         state.buffer.extend_from_slice(&sample.to_le_bytes());
     }
 
@@ -679,7 +718,12 @@ mod tests {
             let finished_tx = finished_tx.clone();
             worker = Some(thread::spawn(move || {
                 started_tx.send(()).unwrap();
-                push_samples(&sink_state, [1i16, 2].into_iter(), &stop_signal);
+                push_samples(
+                    &sink_state,
+                    &CaptureMute::default(),
+                    [1i16, 2].into_iter(),
+                    &stop_signal,
+                );
                 finished_tx.send(()).unwrap();
             }));
             started_rx.recv().unwrap();
