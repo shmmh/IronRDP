@@ -4412,6 +4412,104 @@ fn process_input(
     ))
 }
 
+/// Keeps fast-path input flowing while a server PDU is decoded off the session task.
+struct InputLane<'a, W> {
+    receiver: &'a mut mpsc::Receiver<RdpInputEvent>,
+    /// First event the lane could not send; the session loop handles it next.
+    deferred: &'a mut Option<RdpInputEvent>,
+    batcher: &'a mut FastPathInputBatcher,
+    last_input: &'a mut tokio::time::Instant,
+    last_mouse_pos: &'a mut (u16, u16),
+    session_status: &'a SessionStatus,
+    writer: &'a mut W,
+    close_receiver: &'a mut watch::Receiver<bool>,
+    software_pointer: bool,
+    /// Set when sending input ended the session.
+    exit: Option<RdpControlFlow>,
+}
+
+impl<W: FramedWrite> InputLane<'_, W> {
+    /// Runs `decode` on the blocking pool and sends fast-path input received meanwhile.
+    ///
+    /// The lane stops at the first event that needs the active stage, so input order is preserved.
+    async fn decode<T: Send + 'static>(
+        &mut self,
+        mut active_stage: ActiveStage,
+        mut image: DecodedImage,
+        decode: impl FnOnce(&mut ActiveStage, &mut DecodedImage) -> T + Send + 'static,
+    ) -> SessionResult<(ActiveStage, DecodedImage, T)> {
+        #[cfg(feature = "core-input")]
+        let core_input_ready = active_stage
+            .get_dvc::<CoreInputClient>()
+            .is_some_and(|dvc| dvc.processor().ready());
+        #[cfg(not(feature = "core-input"))]
+        let core_input_ready = false;
+        let mut lane_open = !self.software_pointer && !core_input_ready;
+
+        let mut decode_task = tokio::task::spawn_blocking(move || {
+            let result = decode(&mut active_stage, &mut image);
+            (active_stage, image, result)
+        });
+        loop {
+            let batch_deadline = self.batcher.deadline();
+            tokio::select! {
+                biased;
+                decoded = &mut decode_task => {
+                    return decoded.map_err(|error| ironrdp_session::custom_err!("decode server PDU", error));
+                }
+                event = self.receiver.recv(), if lane_open => match event {
+                    Some(RdpInputEvent::FastPath(events)) => {
+                        trace!(?events);
+                        *self.last_input = tokio::time::Instant::now();
+                        self.session_status.record_user_input_sent();
+                        for event in &events {
+                            if let FastPathInputEvent::MouseEvent(mouse) = event {
+                                *self.last_mouse_pos = (mouse.x_position, mouse.y_position);
+                            }
+                        }
+                        if let Some(batch) = self.batcher.queue(events, tokio::time::Instant::now()) {
+                            lane_open = self.send(&batch).await?;
+                        }
+                    }
+                    // A closed channel is reported by the session loop on its next receive.
+                    other => {
+                        *self.deferred = other;
+                        lane_open = false;
+                    }
+                },
+                _ = sleep_until_deadline(batch_deadline), if lane_open => {
+                    if let Some(batch) = self.batcher.flush(tokio::time::Instant::now()) {
+                        lane_open = self.send(&batch).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes `events` as fast-path input; returns `false` once the session should end.
+    async fn send(&mut self, events: &[FastPathInputEvent]) -> SessionResult<bool> {
+        for frame in ironrdp_session::encode_fastpath_input(events)? {
+            match cancelable_operation(self.writer.write_all(&frame), self.close_receiver).await {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    self.exit = Some(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
+                        "write input",
+                        error
+                    )));
+                    return Ok(false);
+                }
+                None => {
+                    self.exit = Some(RdpControlFlow::TerminatedGracefully(
+                        GracefulDisconnectReason::UserInitiated,
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Completes at `deadline`, or never without one.
 async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
@@ -4627,6 +4725,7 @@ async fn active_session(
     let mut refresh_rect_support = connection_result.refresh_rect_support;
     let mut suppress_output_support = connection_result.suppress_output_support;
     let window_support_level = connection_result.window_support_level;
+    let software_pointer = connection_result.enable_server_pointer && connection_result.pointer_software_rendering;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
 
@@ -4672,6 +4771,7 @@ async fn active_session(
     let mut last_input = now;
     let mut last_mouse_pos = (desktop_size.width / 2, desktop_size.height / 2);
     let mut input_batcher = FastPathInputBatcher::new(input_send_interval, now);
+    let mut deferred_input = None;
     let mut fake_events_interval =
         fake_events_interval.map(|interval| tokio::time::interval(core::cmp::max(interval, Duration::from_secs(1))));
     let mut resize_queue = ResizeQueue::default();
@@ -4777,8 +4877,29 @@ async fn active_session(
                         Err(error) => return Err(ironrdp_session::custom_err!("read frame", error)),
                     };
                     trace!(?action, frame_length = payload.len(), "Frame received");
-                    let mut outputs =
-                        active_stage.process(&mut image, action, &payload, reader.last_read_at())?;
+                    let received_at = reader.last_read_at();
+                    let mut lane = InputLane {
+                        receiver: input_event_receiver,
+                        deferred: &mut deferred_input,
+                        batcher: &mut input_batcher,
+                        last_input: &mut last_input,
+                        last_mouse_pos: &mut last_mouse_pos,
+                        session_status,
+                        writer: &mut writer,
+                        close_receiver,
+                        software_pointer,
+                        exit: None,
+                    };
+                    let processed;
+                    (active_stage, image, processed) = lane
+                        .decode(active_stage, image, move |stage, image| {
+                            stage.process(image, action, &payload, received_at)
+                        })
+                        .await?;
+                    if let Some(flow) = lane.exit {
+                        return Ok(flow);
+                    }
+                    let mut outputs = processed?;
                     #[cfg(feature = "rdpdr")]
                     if let Some(output) = poll_deferred_rdpdr_output(&mut active_stage)? {
                         outputs.push(output);
@@ -4877,14 +4998,28 @@ async fn active_session(
                     }
                     Some(payload) => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
-                            ActiveSessionIteration::tunnel(
-                                SoftSyncTunnelType::RELIABLE_UDP,
-                                active_stage.process_dvc_tunnel(
-                                    &mut image,
-                                    SoftSyncTunnelType::RELIABLE_UDP,
-                                    &payload,
-                                )?,
-                            )
+                            let mut lane = InputLane {
+                                receiver: input_event_receiver,
+                                deferred: &mut deferred_input,
+                                batcher: &mut input_batcher,
+                                last_input: &mut last_input,
+                                last_mouse_pos: &mut last_mouse_pos,
+                                session_status,
+                                writer: &mut writer,
+                                close_receiver,
+                                software_pointer,
+                                exit: None,
+                            };
+                            let processed;
+                            (active_stage, image, processed) = lane
+                                .decode(active_stage, image, move |stage, image| {
+                                    stage.process_dvc_tunnel(image, SoftSyncTunnelType::RELIABLE_UDP, &payload)
+                                })
+                                .await?;
+                            if let Some(flow) = lane.exit {
+                                return Ok(flow);
+                            }
+                            ActiveSessionIteration::tunnel(SoftSyncTunnelType::RELIABLE_UDP, processed?)
                         } else {
                             // The server can send on UDP immediately after its Soft-Sync request,
                             // before the independently ordered request arrives over TCP. Stop
@@ -4918,7 +5053,12 @@ async fn active_session(
                         unreachable!("clipboard receive is pending without the clipboard feature")
                     }
                 }
-                input_event = input_event_receiver.recv() => {
+                input_event = async {
+                    match deferred_input.take() {
+                        Some(event) => Some(event),
+                        None => input_event_receiver.recv().await,
+                    }
+                } => {
                     let input_event = input_event.ok_or_else(|| ironrdp_session::general_err!("GUI is stopped"))?;
 
                     last_input = tokio::time::Instant::now();
