@@ -319,6 +319,14 @@ pub trait GraphicsPipelineHandler: Send {
     /// a decoder is configured.
     fn on_avc420(&mut self, _surface_id: u16, _stream: &Avc420BitmapStream<'_>) {}
 
+    /// Called with the raw sub-streams of an AVC444 or AVC444v2 update, before they are decoded
+    ///
+    /// Both sub-streams belong to one H.264 stream ([MS-RDPEGFX] 2.2.4.5). Called whether or
+    /// not a decoder is configured.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/844018a5-d717-4bc9-bddb-8b4d6be5dd3f
+    fn on_avc444(&mut self, _surface_id: u16, _stream: &Avc444BitmapStream<'_>) {}
+
     /// Called when the server confirms negotiated capabilities
     fn on_capabilities_confirmed(&mut self, _caps: &CapabilitySet) {}
 
@@ -1225,16 +1233,23 @@ impl GraphicsPipelineClient {
             Codec1Type::RemoteFx => self.decode_remotefx(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::Alpha => self.decode_alpha(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::Avc444 | Codec1Type::Avc444v2 => {
+                let stream = Avc444BitmapStream::decode(&mut ReadCursor::new(&pdu.bitmap_data));
+                if let Ok(stream) = &stream {
+                    self.handler.on_avc444(pdu.surface_id, stream);
+                }
                 if !self
                     .h264_decoder
                     .as_ref()
                     .is_some_and(|decoder| decoder.supports_yuv420())
                 {
+                    drop(stream);
                     trace!("No H.264 decoder returning YUV planes, forwarding AVC444 to handler");
                     self.handler.on_unhandled_pdu(&GfxPdu::WireToSurface1(pdu));
                     return Ok(());
                 }
-                self.decode_avc444(pdu.codec_id, pdu.surface_id, &pdu.bitmap_data)
+                stream
+                    .map_err(|e| decode_err!(e))
+                    .and_then(|stream| self.decode_avc444(pdu.codec_id, pdu.surface_id, &stream))
             }
             Codec1Type::Uncompressed => {
                 self.handle_uncompressed(pdu);
@@ -1506,9 +1521,12 @@ impl GraphicsPipelineClient {
     /// are painted.
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
-    fn decode_avc444(&mut self, codec_id: Codec1Type, surface_id: u16, bitmap_data: &[u8]) -> PduResult<()> {
-        let mut cursor = ReadCursor::new(bitmap_data);
-        let stream = Avc444BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
+    fn decode_avc444(
+        &mut self,
+        codec_id: Codec1Type,
+        surface_id: u16,
+        stream: &Avc444BitmapStream<'_>,
+    ) -> PduResult<()> {
         let layout = if codec_id == Codec1Type::Avc444 {
             Avc444Layout::V1
         } else {
@@ -4025,12 +4043,21 @@ mod tests {
         assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
     }
 
-    /// Records the raw AVC420 streams handed to [`GraphicsPipelineHandler::on_avc420`].
+    /// Records the raw AVC420 streams handed to [`GraphicsPipelineHandler::on_avc420`], and the
+    /// first sub-stream of those handed to [`GraphicsPipelineHandler::on_avc444`].
     struct TappingHandler {
         streams: Arc<Mutex<Vec<(u16, Vec<ExclusiveRectangle>, Vec<u8>)>>>,
     }
 
     impl GraphicsPipelineHandler for TappingHandler {
+        fn on_avc444(&mut self, surface_id: u16, stream: &Avc444BitmapStream<'_>) {
+            self.streams.lock().expect("streams lock").push((
+                surface_id,
+                stream.stream1.rectangles.clone(),
+                stream.stream1.data.to_vec(),
+            ));
+        }
+
         fn on_avc420(&mut self, surface_id: u16, stream: &Avc420BitmapStream<'_>) {
             self.streams.lock().expect("streams lock").push((
                 surface_id,
@@ -4075,6 +4102,62 @@ mod tests {
 
         let streams = streams.lock().expect("streams lock");
         assert_eq!(*streams, vec![(3, vec![region], vec![0u8])]);
+    }
+
+    #[test]
+    fn avc444_streams_reach_the_handler_without_a_decoder() {
+        use ironrdp_core::{Encode as _, WriteCursor};
+
+        let streams = Arc::new(Mutex::new(Vec::new()));
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(TappingHandler {
+                streams: Arc::clone(&streams),
+            }),
+            None,
+        );
+        let region = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        let stream = Avc444BitmapStream {
+            encoding: Encoding::LUMA,
+            stream1: Avc420BitmapStream {
+                rectangles: vec![region.clone()],
+                quant_qual_vals: vec![crate::pdu::QuantQuality {
+                    quantization_parameter: 22,
+                    progressive: false,
+                    quality: 100,
+                }],
+                data: &[7u8],
+            },
+            stream2: None,
+        };
+        let mut bitmap_data = vec![0u8; stream.size()];
+        stream
+            .encode(&mut WriteCursor::new(&mut bitmap_data))
+            .expect("encode avc444 stream");
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 3,
+                width: 16,
+                height: 16,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .expect("create surface");
+        client
+            .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+                surface_id: 3,
+                codec_id: Codec1Type::Avc444v2,
+                pixel_format: PixelFormat::XRgb,
+                destination_rectangle: region.clone(),
+                bitmap_data,
+            }))
+            .expect("tap avc444");
+
+        let streams = streams.lock().expect("streams lock");
+        assert_eq!(*streams, vec![(3, vec![region], vec![7u8])]);
     }
 
     #[test]

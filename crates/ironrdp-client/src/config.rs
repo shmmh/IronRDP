@@ -556,8 +556,9 @@ pub struct ChannelConfig {
     /// Receives the graphics pipeline's raw AVC420 stream and changed areas, for forwarding the
     /// session elsewhere. `None` (the default) taps nothing.
     pub graphics_tap: Option<crate::graphics_tap::GraphicsTap>,
-    /// Advertises AVC444 to the server. Defaults to `true`; turn it off when the H.264 stream
-    /// is forwarded to decoders that only play 4:2:0, such as browsers.
+    /// Advertises AVC444 (the V10 capability sets) to the server. Defaults to `true`. A graphics
+    /// tap gets AVC444 as its 4:2:0 main view; turn this off to have the server send AVC420
+    /// only, through V8.1.
     pub avc444: bool,
 }
 
