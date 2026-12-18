@@ -1,11 +1,13 @@
 use ironrdp_client::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent};
 use ironrdp_core::{decode, encode_vec};
+use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_rail::pdu::{
     AccentColor, ActivatePdu, ClientStatusPdu, ClientSystemParameter, ClientSystemParametersPdu, CloakPdu, ExecutePdu,
     ExecuteResult, ExecuteResultPdu, FilterKeys, HandshakeExPdu, HandshakePdu, HighContrast, LocalMoveSizePdu,
     MinMaxInfoPdu, MoveSizeType, RailPdu, Rectangle, SnapArrangePdu, StickyKeys, SystemParameterRectangle,
     TaskbarInfoPdu, TaskbarMessage, ToggleKeys, WindowMovePdu,
 };
+use ironrdp_rail::pdu::{LanguageBarInfoPdu, LanguageImeInfoPdu, LanguageProfileType, RailGuid};
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 use proptest::prelude::*;
 use rstest::rstest;
@@ -95,6 +97,48 @@ fn handshake_advertises_configured_client_status_flags() {
         decode::<RailPdu>(&messages[1].encode_unframed_pdu().unwrap()).unwrap(),
         RailPdu::ClientStatus(ClientStatusPdu { flags: 0 })
     ));
+}
+
+fn client_with_support_level(support_level: Option<RailSupportLevel>) -> RailClient {
+    let mut client = RailClient::new(1, 1, 1);
+    if let Some(level) = support_level {
+        client.set_support_level(level);
+    }
+    client
+        .process(&encode_vec(&RailPdu::Handshake(HandshakePdu { build_number: 1 })).unwrap())
+        .unwrap();
+    client.complete_desktop_synchronization().unwrap();
+    client
+}
+
+fn keyboard_layout_info() -> RailInputEvent {
+    RailInputEvent::LanguageIme(LanguageImeInfoPdu {
+        profile_type: LanguageProfileType::KeyboardLayout,
+        language_id: 0x0407,
+        language_profile_clsid: RailGuid([0; 16]),
+        profile_guid: RailGuid([0; 16]),
+        keyboard_layout: 0x0000_0407,
+    })
+}
+
+#[test]
+fn language_info_is_sent_only_when_negotiated() {
+    let mut client = client_with_support_level(Some(
+        RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED,
+    ));
+    let messages: Vec<_> = client.queue_input(keyboard_layout_info()).unwrap().into();
+    assert!(matches!(
+        decode::<RailPdu>(&messages[0].encode_unframed_pdu().unwrap()).unwrap(),
+        RailPdu::LanguageImeInfo(LanguageImeInfoPdu {
+            keyboard_layout: 0x0000_0407,
+            ..
+        })
+    ));
+    let hidden = RailInputEvent::LanguageBar(LanguageBarInfoPdu { status: 0x0000_0008 });
+    assert!(Vec::<SvcMessage>::from(client.queue_input(hidden).unwrap()).is_empty());
+
+    let mut unknown = client_with_support_level(None);
+    assert!(Vec::<SvcMessage>::from(unknown.queue_input(keyboard_layout_info()).unwrap()).is_empty());
 }
 
 #[test]

@@ -187,6 +187,8 @@ pub struct ConnectionResult {
     /// `None` means Window List was absent or disabled, so windowing orders
     /// retain ordinary desktop-session handling.
     pub window_support_level: Option<WindowSupportLevel>,
+    /// RAIL extensions supported by both sides; `None` outside RemoteApp mode.
+    pub rail_support_level: Option<rdp::capability_sets::RailSupportLevel>,
     /// The monitor layout reported by the server during connection finalization.
     pub monitor_layout: Option<rdp::finalization_messages::MonitorLayoutPdu>,
     /// The latest network characteristics reported before connection activation.
@@ -2174,6 +2176,7 @@ impl Sequence for ClientConnector {
                                     refresh_rect_support,
                                     suppress_output_support,
                                     window_support_level,
+                                    rail_support_level: connection_activation.rail_support_level(),
                                     monitor_layout: connection_activation.monitor_layout(),
                                     network_characteristics: self.network_characteristics.take(),
                                     activation_factory: ConnectionActivationFactory::new(

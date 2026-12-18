@@ -2,15 +2,18 @@ use std::collections::VecDeque;
 
 use ironrdp_core::{AsAny, decode};
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
+use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_pdu::{PduError, PduErrorExt as _, PduErrorKind, PduResult, decode_err};
 use ironrdp_rail::pdu::{
     ActivatePdu, ClientStatusPdu, ClientSystemParameter, ClientSystemParametersPdu, CloakPdu, CompartmentInfoPdu,
     ExecutePdu, ExecuteResultPdu, GetApplicationIdRequestPdu, GetApplicationIdResponseExPdu,
-    GetApplicationIdResponsePdu, HandshakeExPdu, HandshakePdu, LanguageBarInfoPdu, LocalMoveSizePdu, MinMaxInfoPdu,
-    NotifyEventPdu, PowerDisplayRequestPdu, RailPdu, ServerSystemParametersPdu, SnapArrangePdu, SystemCommandPdu,
-    SystemMenuPdu, SystemParameterRectangle, TaskbarInfoPdu, WindowMovePdu, ZOrderSyncPdu,
+    GetApplicationIdResponsePdu, HandshakeExPdu, HandshakePdu, LanguageBarInfoPdu, LanguageImeInfoPdu,
+    LocalMoveSizePdu, MinMaxInfoPdu, NotifyEventPdu, PowerDisplayRequestPdu, RailPdu, ServerSystemParametersPdu,
+    SnapArrangePdu, SystemCommandPdu, SystemMenuPdu, SystemParameterRectangle, TaskbarInfoPdu, WindowMovePdu,
+    ZOrderSyncPdu,
 };
 use ironrdp_svc::{ChannelFlags, SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
+use tracing::debug;
 
 /// Client-originated RAIL messages a host forwards to the server ([MS-RDPERP] 2.2.2).
 ///
@@ -37,6 +40,26 @@ pub enum RailInputEvent {
     /// MS-RDPERP 2.2.2.12.1 Window Cloak State Change PDU (TS_RAIL_ORDER_CLOAK): the local
     /// shell cloaked or uncloaked a window.
     Cloak(CloakPdu),
+    /// MS-RDPERP 2.2.2.9.1 Language Bar Information PDU: the client's language bar state.
+    /// Dropped unless both sides support a docked language bar.
+    LanguageBar(LanguageBarInfoPdu),
+    /// MS-RDPERP 2.2.2.10.1 Language Profile Information PDU: the client's input language.
+    /// Dropped unless both sides support language and IME sync.
+    LanguageIme(LanguageImeInfoPdu),
+    /// MS-RDPERP 2.2.2.10.2 Compartment Status Information PDU: the client's IME state.
+    /// Dropped unless both sides support language and IME sync.
+    Compartment(CompartmentInfoPdu),
+}
+
+impl RailInputEvent {
+    /// The negotiated RAIL extension this event needs, if any.
+    fn required_support(&self) -> Option<RailSupportLevel> {
+        match self {
+            Self::LanguageBar(_) => Some(RailSupportLevel::DOCKED_LANGBAR_SUPPORTED),
+            Self::LanguageIme(_) | Self::Compartment(_) => Some(RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED),
+            _ => None,
+        }
+    }
 }
 
 impl From<RailInputEvent> for RailPdu {
@@ -50,6 +73,9 @@ impl From<RailInputEvent> for RailPdu {
             RailInputEvent::WindowMove(pdu) => Self::WindowMove(pdu),
             RailInputEvent::SnapArrange(pdu) => Self::SnapArrange(pdu),
             RailInputEvent::Cloak(pdu) => Self::Cloak(pdu),
+            RailInputEvent::LanguageBar(pdu) => Self::LanguageBarInfo(pdu),
+            RailInputEvent::LanguageIme(pdu) => Self::LanguageImeInfo(pdu),
+            RailInputEvent::Compartment(pdu) => Self::CompartmentInfo(pdu),
         }
     }
 }
@@ -135,6 +161,8 @@ pub struct RailClient {
     system_parameters: Vec<ClientSystemParameter>,
     /// The server's HandshakeEx flags, or `0` after a plain Handshake.
     handshake_ex_flags: u32,
+    /// RAIL extensions both sides support; `None` until the connection reports them.
+    support_level: Option<RailSupportLevel>,
     state: RailState,
     desktop_synchronized: bool,
     queued_pdus: VecDeque<QueuedRailPdu>,
@@ -164,6 +192,7 @@ impl RailClient {
                 ClientSystemParameter::MouseButtonSwap(false),
             ],
             handshake_ex_flags: 0,
+            support_level: None,
             state: RailState::WaitingForHandshake,
             desktop_synchronized: false,
             queued_pdus: VecDeque::new(),
@@ -227,8 +256,26 @@ impl RailClient {
     }
 
     /// Queues a client-originated RAIL input event.
+    ///
+    /// Events that need a RAIL extension the server did not negotiate are dropped.
     pub fn queue_input(&mut self, event: RailInputEvent) -> PduResult<RailSvcMessages> {
+        if let Some(required) = event.required_support()
+            && !self.supports(required)
+        {
+            debug!(?event, "RAIL input needs an extension the server lacks; dropped");
+            return Ok(Vec::new().into());
+        }
         self.queue_pdu(QueuedRailPdu::Input(event))
+    }
+
+    /// Records the RAIL extensions negotiated in the capability exchange.
+    pub fn set_support_level(&mut self, support_level: RailSupportLevel) {
+        self.support_level = Some(support_level);
+    }
+
+    /// Whether both sides support `extension`; unknown before the connection reports it.
+    pub fn supports(&self, extension: RailSupportLevel) -> bool {
+        self.support_level.is_some_and(|level| level.contains(extension))
     }
 
     /// Releases queued RAIL input after the server completes desktop synchronization.

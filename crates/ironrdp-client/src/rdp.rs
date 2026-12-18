@@ -4861,6 +4861,7 @@ async fn active_session(
     let mut refresh_rect_support = connection_result.refresh_rect_support;
     let mut suppress_output_support = connection_result.suppress_output_support;
     let window_support_level = connection_result.window_support_level;
+    let rail_support_level = connection_result.rail_support_level;
     let software_pointer = connection_result.enable_server_pointer && connection_result.pointer_software_rendering;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
@@ -4886,6 +4887,11 @@ async fn active_session(
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
     }
     active_stage.set_window_support_level(window_support_level);
+    if let Some(level) = rail_support_level
+        && let Some(rail_client) = active_stage.get_svc_processor_mut::<RailClient>()
+    {
+        rail_client.set_support_level(level);
+    }
     if let Some(execute) = initial_rail_execute {
         let rail_client = active_stage
             .get_svc_processor_mut::<RailClient>()

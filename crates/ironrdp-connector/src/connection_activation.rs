@@ -37,6 +37,7 @@ const MAX_DESKTOP_DIM: u16 = 32766;
 pub struct ConnectionActivationSequence {
     state: ConnectionActivationState,
     monitor_layout: Option<rdp::finalization_messages::MonitorLayoutPdu>,
+    rail_support_level: Option<RailSupportLevel>,
     config: Config,
     // The MCS channel IDs are invariant for the whole life of the sequence: they are negotiated
     // once and never change, even across a Deactivation-Reactivation Sequence. They are stored
@@ -53,6 +54,7 @@ impl ConnectionActivationSequence {
         Self {
             state: ConnectionActivationState::CapabilitiesExchange,
             monitor_layout: None,
+            rail_support_level: None,
             config,
             io_channel_id,
             user_channel_id,
@@ -75,6 +77,11 @@ impl ConnectionActivationSequence {
     /// Returns the server-reported monitor layout received during this activation.
     pub fn monitor_layout(&self) -> Option<rdp::finalization_messages::MonitorLayoutPdu> {
         self.monitor_layout.clone()
+    }
+
+    /// Returns the RAIL extensions both sides support, when RemoteApp mode was negotiated.
+    pub fn rail_support_level(&self) -> Option<RailSupportLevel> {
+        self.rail_support_level
     }
 }
 
@@ -260,6 +267,11 @@ impl Sequence for ConnectionActivationSequence {
 
                 let window_list = server_window_list(&capability_sets);
                 let window_support_level = negotiated_window_support_level(window_list.as_ref());
+                self.rail_support_level = negotiated_rail_support_level(
+                    self.config.remote_application_mode,
+                    self.config.rail_support_level,
+                    &capability_sets,
+                );
 
                 let (refresh_rect_support, suppress_output_support) = capability_sets
                     .iter()
@@ -518,6 +530,22 @@ fn negotiated_window_support_level(window_list: Option<&WindowList>) -> Option<W
     })
 }
 
+fn negotiated_rail_support_level(
+    remote_application_mode: bool,
+    client_level: RailSupportLevel,
+    server_capability_sets: &[CapabilitySet],
+) -> Option<RailSupportLevel> {
+    if !remote_application_mode {
+        return None;
+    }
+    server_capability_sets
+        .iter()
+        .find_map(|capability_set| match capability_set {
+            CapabilitySet::Rail(rail) => Some(rail.support_level & client_level),
+            _ => None,
+        })
+}
+
 fn remote_app_rail_capability(
     remote_application_mode: bool,
     rail_support_level: RailSupportLevel,
@@ -743,8 +771,8 @@ mod tests {
     };
 
     use super::{
-        create_client_confirm_active, negotiated_window_support_level, remote_app_rail_capability,
-        requested_bitmap_color_depth, server_window_list,
+        create_client_confirm_active, negotiated_rail_support_level, negotiated_window_support_level,
+        remote_app_rail_capability, requested_bitmap_color_depth, server_window_list,
     };
     use crate::{BitmapConfig, Config, Credentials, DesktopSize};
 
@@ -763,6 +791,25 @@ mod tests {
                 expected_color_depth
             );
         }
+    }
+
+    #[test]
+    fn rail_support_level_is_what_both_sides_support() {
+        let server = vec![CapabilitySet::Rail(Rail {
+            support_level: RailSupportLevel::SUPPORTED
+                | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED
+                | RailSupportLevel::HANDSHAKE_EX_SUPPORTED,
+        })];
+        let client = RailSupportLevel::SUPPORTED
+            | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED
+            | RailSupportLevel::DOCKED_LANGBAR_SUPPORTED;
+
+        assert_eq!(
+            negotiated_rail_support_level(true, client, &server),
+            Some(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED)
+        );
+        assert_eq!(negotiated_rail_support_level(false, client, &server), None);
+        assert_eq!(negotiated_rail_support_level(true, client, &[]), None);
     }
 
     #[test]
