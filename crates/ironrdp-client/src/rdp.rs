@@ -165,6 +165,19 @@ pub enum RdpOutputEvent {
     /// Routed through this same output channel (rather than a side-channel callback) so it is
     /// strictly ordered with respect to [`RdpOutputEvent::Connected`] and every other event.
     DesktopUpdate(DesktopUpdate),
+    /// A changed region already written into the embedder's [`DesktopSink`].
+    ///
+    /// Sent instead of [`RdpOutputEvent::DesktopUpdate`] when a sink is installed with
+    /// [`RdpClient::with_desktop_sink`]. `region` uses inclusive framebuffer coordinates.
+    DesktopDamage {
+        width: NonZeroU16,
+        height: NonZeroU16,
+        region: InclusiveRectangle,
+    },
+    /// The graphics pipeline decoded its first surface command with this codec.
+    GraphicsCodec(ironrdp_egfx::pdu::Codec1Type),
+    /// Whether dynamic channels currently run over the reliable UDP tunnel (`true`) or TCP.
+    ReliableUdp(bool),
     ConnectionFailure(ironrdp_connector::ConnectorError),
     PointerDefault,
     PointerHidden,
@@ -394,6 +407,16 @@ impl DesktopUpdate {
     pub fn into_parts(self) -> (Vec<u32>, NonZeroU16, NonZeroU16, InclusiveRectangle) {
         (self.buffer, self.width, self.height, self.region)
     }
+}
+
+/// Receives desktop pixels directly from the session loop, avoiding a packed copy per update.
+///
+/// Called on the session task, so implementations should only copy and return.
+pub trait DesktopSink: Send + Sync {
+    /// Copies the inclusive `region` out of `image`, RGBA rows of `width` pixels each.
+    ///
+    /// A new `width` or `height` means the desktop was resized; the region then covers it all.
+    fn write_region(&self, image: &[u8], width: NonZeroU16, height: NonZeroU16, region: &InclusiveRectangle);
 }
 
 impl RdpOutputEvent {
@@ -1176,6 +1199,7 @@ pub struct RdpClient {
     auto_reconnect_maximum_attempts: Option<u32>,
     shared_auto_reconnect_cookie: Option<SharedAutoReconnectCookie>,
     desktop_update_enabled: bool,
+    desktop_sink: Option<Arc<dyn DesktopSink>>,
     #[cfg(feature = "clipboard")]
     cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
     #[cfg(feature = "rdpdr")]
@@ -1202,6 +1226,7 @@ impl RdpClient {
             auto_reconnect_maximum_attempts: None,
             shared_auto_reconnect_cookie: None,
             desktop_update_enabled: false,
+            desktop_sink: None,
             #[cfg(feature = "clipboard")]
             cliprdr_backend_factory: None,
             #[cfg(feature = "rdpdr")]
@@ -1262,6 +1287,15 @@ impl RdpClient {
     #[must_use]
     pub fn with_desktop_updates(mut self) -> Self {
         self.desktop_update_enabled = true;
+        self
+    }
+
+    /// Writes changed desktop regions straight into `sink` and announces them with
+    /// [`RdpOutputEvent::DesktopDamage`], instead of packing [`RdpOutputEvent::DesktopUpdate`]s.
+    #[must_use]
+    pub fn with_desktop_sink(mut self, sink: Arc<dyn DesktopSink>) -> Self {
+        self.desktop_update_enabled = true;
+        self.desktop_sink = Some(sink);
         self
     }
 
@@ -1695,6 +1729,7 @@ impl RdpClient {
                 self.config.rail_initial_execute.clone(),
                 &self.output_event_sender,
                 self.desktop_update_enabled,
+                self.desktop_sink.as_deref(),
                 &mut self.input_event_receiver,
                 &mut self.clipboard_event_receiver,
                 &mut self.close_receiver,
@@ -3858,7 +3893,10 @@ where
 
 /// Finishes the connection, bootstrapping reliable UDP to `udp_peer` when the server asks;
 /// a failed bootstrap stays on TCP.
-#[expect(clippy::too_many_arguments, reason = "connect_finalize's arguments plus the UDP peer")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connect_finalize's arguments plus the UDP peer"
+)]
 async fn finalize_with_udp<S, N>(
     upgraded: ironrdp_tokio::Upgraded,
     connector: ironrdp_connector::ClientConnector,
@@ -4701,6 +4739,31 @@ fn process_rdpdr_drive_change(
     }
 }
 
+/// Writes `region` into the sink when there is one, otherwise packs it into a [`DesktopUpdate`].
+fn desktop_region_event(
+    image: &DecodedImage,
+    width: NonZeroU16,
+    height: NonZeroU16,
+    region: InclusiveRectangle,
+    sink: Option<&dyn DesktopSink>,
+) -> SessionResult<RdpOutputEvent> {
+    let Some(sink) = sink else {
+        return pack_desktop_update(image, width, height, region).map(RdpOutputEvent::DesktopUpdate);
+    };
+    let in_bounds = region.left <= region.right
+        && region.top <= region.bottom
+        && region.right < width.get()
+        && region.bottom < height.get();
+    let expected_len = usize::from(width.get()) * usize::from(height.get()) * 4;
+    if !in_bounds || image.data().len() < expected_len {
+        return Err(ironrdp_session::general_err!(
+            "desktop update exceeds framebuffer bounds"
+        ));
+    }
+    sink.write_region(image.data(), width, height, &region);
+    Ok(RdpOutputEvent::DesktopDamage { width, height, region })
+}
+
 fn pack_desktop_update(
     image: &DecodedImage,
     width: NonZeroU16,
@@ -4776,6 +4839,7 @@ async fn active_session(
     initial_rail_execute: Option<ExecutePdu>,
     output_event_sender: &crate::output_channel::OutputEventSender,
     desktop_update_enabled: bool,
+    desktop_sink: Option<&dyn DesktopSink>,
     input_event_receiver: &mut mpsc::Receiver<RdpInputEvent>,
     clipboard_event_receiver: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
     close_receiver: &mut watch::Receiver<bool>,
@@ -4796,6 +4860,7 @@ async fn active_session(
     let software_pointer = connection_result.enable_server_pointer && connection_result.pointer_software_rendering;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
+    let mut reported_reliable_udp = false;
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -5701,6 +5766,27 @@ async fn active_session(
             }
         }
 
+        #[cfg(feature = "udp")]
+        let reliable_udp = udp_tunnel.transport.is_some();
+        #[cfg(not(feature = "udp"))]
+        let reliable_udp = false;
+        let mut status_events = Vec::new();
+        if reliable_udp != reported_reliable_udp {
+            reported_reliable_udp = reliable_udp;
+            status_events.push(RdpOutputEvent::ReliableUdp(reliable_udp));
+        }
+        if let Some(mut graphics) = active_stage.get_dvc_mut::<GraphicsPipelineClient>() {
+            let codecs = graphics.processor_mut().take_new_codecs();
+            status_events.extend(codecs.into_iter().map(RdpOutputEvent::GraphicsCodec));
+        }
+        for event in status_events {
+            if !send_active_output_event(output_event_sender, event, close_receiver).await? {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            }
+        }
+
         let mut desktop_damage_regions = active_stage.take_damage_regions();
         let mut desktop_damage_delivered = false;
         for out in iteration.outputs {
@@ -5742,7 +5828,7 @@ async fn active_session(
                         let extent = (width, height);
                         if desktop_update_extent != Some(extent) {
                             desktop_update_extent = Some(extent);
-                            let update = pack_desktop_update(
+                            let update = desktop_region_event(
                                 &image,
                                 width,
                                 height,
@@ -5752,14 +5838,9 @@ async fn active_session(
                                     right: width.get() - 1,
                                     bottom: height.get() - 1,
                                 },
+                                desktop_sink,
                             )?;
-                            if !send_active_output_event(
-                                output_event_sender,
-                                RdpOutputEvent::DesktopUpdate(update),
-                                close_receiver,
-                            )
-                            .await?
-                            {
+                            if !send_active_output_event(output_event_sender, update, close_receiver).await? {
                                 return Ok(RdpControlFlow::TerminatedGracefully(
                                     GracefulDisconnectReason::UserInitiated,
                                 ));
@@ -5770,14 +5851,8 @@ async fn active_session(
                                 desktop_damage_regions.push(region);
                             }
                             for region in desktop_damage_regions.drain(..) {
-                                let update = pack_desktop_update(&image, width, height, region)?;
-                                if !send_active_output_event(
-                                    output_event_sender,
-                                    RdpOutputEvent::DesktopUpdate(update),
-                                    close_receiver,
-                                )
-                                .await?
-                                {
+                                let update = desktop_region_event(&image, width, height, region, desktop_sink)?;
+                                if !send_active_output_event(output_event_sender, update, close_receiver).await? {
                                     return Ok(RdpControlFlow::TerminatedGracefully(
                                         GracefulDisconnectReason::UserInitiated,
                                     ));
