@@ -1162,6 +1162,9 @@ impl ResizeQueue {
 
 // ── RdpClient ─────────────────────────────────────────────────────────────────
 
+/// An auto-reconnect cookie passed from one [`RdpClient`] to the next.
+pub type SharedAutoReconnectCookie = Arc<std::sync::Mutex<Option<ServerAutoReconnect>>>;
+
 pub struct RdpClient {
     config: Config,
     output_event_sender: crate::output_channel::OutputEventSender,
@@ -1171,6 +1174,7 @@ pub struct RdpClient {
     close_receiver: watch::Receiver<bool>,
     graceful_close_receiver: watch::Receiver<bool>,
     auto_reconnect_maximum_attempts: Option<u32>,
+    shared_auto_reconnect_cookie: Option<SharedAutoReconnectCookie>,
     desktop_update_enabled: bool,
     #[cfg(feature = "clipboard")]
     cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
@@ -1196,6 +1200,7 @@ impl RdpClient {
             close_receiver,
             graceful_close_receiver,
             auto_reconnect_maximum_attempts: None,
+            shared_auto_reconnect_cookie: None,
             desktop_update_enabled: false,
             #[cfg(feature = "clipboard")]
             cliprdr_backend_factory: None,
@@ -1236,6 +1241,14 @@ impl RdpClient {
     #[must_use]
     pub fn with_auto_reconnect(mut self, maximum_attempts: u32) -> Self {
         self.auto_reconnect_maximum_attempts = Some(maximum_attempts);
+        self
+    }
+
+    /// Resumes from the auto-reconnect cookie a previous client left in `cookie`, and keeps the
+    /// newest cookie there, so a fresh client after a forced reconnect still skips the logon.
+    #[must_use]
+    pub fn with_shared_auto_reconnect_cookie(mut self, cookie: SharedAutoReconnectCookie) -> Self {
+        self.shared_auto_reconnect_cookie = Some(cookie);
         self
     }
 
@@ -1386,7 +1399,12 @@ impl RdpClient {
 
         // ── Connection + session loop ─────────────────────────────────────────
         let auto_reconnect_policy = self.auto_reconnect_maximum_attempts.map(AutoReconnectPolicy::new);
-        let mut auto_reconnect_cookie = None;
+        let mut auto_reconnect_cookie = self
+            .shared_auto_reconnect_cookie
+            .as_ref()
+            .and_then(|shared| shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone());
+        // A cookie handed over from a previous client is a resumption from the first attempt.
+        let mut resuming = auto_reconnect_cookie.is_some();
         let mut reconnect_attempt = 0;
         let mut server_redirections = 0;
 
@@ -1398,9 +1416,10 @@ impl RdpClient {
 
             // Only a transport-loss retry may attach the session-bound ARC cookie. Display
             // fallback reconnects establish a new desktop session and must not reuse it.
-            let reconnect_cookie = (reconnect_attempt != 0)
+            let reconnect_cookie = (reconnect_attempt != 0 || resuming)
                 .then_some(auto_reconnect_cookie.as_ref())
                 .flatten();
+            resuming = false;
             let used_auto_reconnect_cookie = reconnect_cookie.is_some();
             #[cfg(feature = "telemetry")]
             let connection_started = Instant::now();
@@ -1594,6 +1613,9 @@ impl RdpClient {
             // Only a subsequent Save Session Info PDU may provide a replacement.
             if used_auto_reconnect_cookie {
                 auto_reconnect_cookie = None;
+                if let Some(shared) = &self.shared_auto_reconnect_cookie {
+                    *shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                }
                 self.input_event_sender
                     .session_status
                     .set_auto_reconnect_cookie_available(false);
@@ -1686,6 +1708,9 @@ impl RdpClient {
                 connection_started,
             )
             .await;
+            if let Some(shared) = &self.shared_auto_reconnect_cookie {
+                *shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = auto_reconnect_cookie.clone();
+            }
             // An iteration that ends the session, by terminating or failing, exits before the session loop delivers
             // the events dynamic channel handlers raised during it. A closed output channel leaves nobody to tell.
             let _ = self.output_event_sender.send_deferred(&mut self.close_receiver).await;
