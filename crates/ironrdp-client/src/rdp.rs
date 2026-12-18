@@ -2974,6 +2974,10 @@ fn build_connector(
         connector = connector.with_entra_auth();
     }
 
+    if config.restricted_admin {
+        connector = connector.with_restricted_admin()?;
+    }
+
     if let Some(load_balance_info) = &config.load_balance_info {
         connector = connector.with_load_balance_info(load_balance_info.clone());
     }

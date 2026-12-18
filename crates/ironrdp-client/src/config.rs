@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use ironrdp_cfg::PropertySetExt as _;
 pub use ironrdp_cfg::RemoteGuardMode;
 use ironrdp_connector::credssp::KdcResolution;
+use ironrdp_pdu::rdp::client_info::TimezoneInfo;
 use ironrdp_propertyset::PropertySet;
 use ironrdp_rail::pdu::ExecutePdu;
 use url::Url;
@@ -122,6 +123,7 @@ pub struct Config {
     pub(crate) vmconnect_current_user: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) remote_guard_mode: RemoteGuardMode,
+    pub(crate) restricted_admin: bool,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -240,6 +242,11 @@ impl Config {
         self.remote_guard_mode
     }
 
+    /// Restricted Admin mode: NLA without delegating credentials.
+    pub fn restricted_admin(&self) -> bool {
+        self.restricted_admin
+    }
+
     #[cfg(feature = "__test")]
     #[doc(hidden)]
     pub fn __test_set_remote_guard_mode(&mut self, mode: RemoteGuardMode) {
@@ -346,6 +353,7 @@ impl fmt::Debug for Config {
         }
         s.field("kerberos_config", &self.kerberos_config);
         s.field("remote_guard_mode", &self.remote_guard_mode);
+        s.field("restricted_admin", &self.restricted_admin);
         s.field("input_send_interval", &self.input_send_interval);
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
@@ -1055,6 +1063,9 @@ pub struct ConfigBuilder {
     avd_sso_logon_token: Option<zeroize::Zeroizing<String>>,
     kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     remote_guard_mode: RemoteGuardMode,
+    restricted_admin: bool,
+    smart_card: Option<ironrdp_connector::SmartCardIdentity>,
+    timezone_info: Option<TimezoneInfo>,
     input_send_interval: Option<Duration>,
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
@@ -1795,6 +1806,31 @@ impl ConfigBuilder {
         self
     }
 
+    /// Restricted Admin mode: CredSSP authenticates, then delegates empty credentials.
+    ///
+    /// The server must support it; it does not combine with Remote Credential Guard.
+    #[must_use]
+    pub fn with_restricted_admin(mut self, enabled: bool) -> Self {
+        self.restricted_admin = enabled;
+        self
+    }
+
+    /// Signs in with a smart card; the password set with [`Self::with_password`] is its PIN.
+    ///
+    /// Smart card NLA uses Kerberos PKINIT, so a Kerberos configuration is also needed.
+    #[must_use]
+    pub fn with_smart_card(mut self, identity: ironrdp_connector::SmartCardIdentity) -> Self {
+        self.smart_card = Some(identity);
+        self
+    }
+
+    /// The client time zone sent in the Client Info PDU; the default is UTC.
+    #[must_use]
+    pub fn with_timezone_info(mut self, timezone: TimezoneInfo) -> Self {
+        self.timezone_info = Some(timezone);
+        self
+    }
+
     #[cfg(feature = "__test")]
     #[doc(hidden)]
     pub fn __test_remote_guard_mode_and_properties(&self) -> (RemoteGuardMode, &PropertySet) {
@@ -2389,7 +2425,6 @@ impl ConfigBuilder {
     )]
     pub fn build(mut self) -> anyhow::Result<Config> {
         use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
-        use ironrdp_pdu::rdp::client_info::TimezoneInfo;
 
         if let Some(scale) = self.device_scale_factor {
             anyhow::ensure!(
@@ -2759,11 +2794,30 @@ impl ConfigBuilder {
             None
         };
 
-        let connector = ironrdp_connector::Config {
-            credentials: ironrdp_connector::Credentials::UsernamePassword {
+        if self.restricted_admin {
+            if self.remote_guard_mode.is_enabled() {
+                anyhow::bail!("Restricted Admin cannot be combined with remote credential guard");
+            }
+            if !enable_credssp {
+                anyhow::bail!("Restricted Admin requires CredSSP");
+            }
+        }
+        if self.smart_card.is_some() && (!enable_credssp || kerberos_config.is_none()) {
+            anyhow::bail!("smart card sign-in requires CredSSP with Kerberos");
+        }
+        let credentials = match self.smart_card {
+            Some(identity) => ironrdp_connector::Credentials::SmartCard {
+                pin: self.password.unwrap_or_default(),
+                config: Some(identity),
+            },
+            None => ironrdp_connector::Credentials::UsernamePassword {
                 username: self.username.unwrap_or_default(),
                 password: self.password.unwrap_or_default(),
             },
+        };
+
+        let connector = ironrdp_connector::Config {
+            credentials,
             domain: self.domain,
             enable_tls,
             enable_credssp,
@@ -2811,7 +2865,7 @@ impl ConfigBuilder {
             rdp_version: self.rdp_version.unwrap_or(ironrdp_pdu::gcc::RdpVersion::V5_PLUS),
             compression_type,
             performance_flags: self.performance_flags.unwrap_or_default(),
-            timezone_info: TimezoneInfo::default(),
+            timezone_info: self.timezone_info.unwrap_or_default(),
             alternate_shell: if remote_application_mode {
                 String::new()
             } else {
@@ -2863,6 +2917,7 @@ impl ConfigBuilder {
             vmconnect_current_user: self.vmconnect_current_user,
             kerberos_config,
             remote_guard_mode: self.remote_guard_mode,
+            restricted_admin: self.restricted_admin,
             input_send_interval: self.input_send_interval,
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
