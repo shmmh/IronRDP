@@ -545,6 +545,12 @@ pub struct ChannelConfig {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub egfx_persistent_cache: Option<PathBuf>,
+    /// Receives the graphics pipeline's raw AVC420 stream and changed areas, for forwarding the
+    /// session elsewhere. `None` (the default) taps nothing.
+    pub graphics_tap: Option<crate::graphics_tap::GraphicsTap>,
+    /// Advertises AVC444 to the server. Defaults to `true`; turn it off when the H.264 stream
+    /// is forwarded to decoders that only play 4:2:0, such as browsers.
+    pub avc444: bool,
 }
 
 impl Default for ChannelConfig {
@@ -598,6 +604,8 @@ impl Default for ChannelConfig {
             pnp: None,
             h264_decoder: crate::h264::H264DecoderFactory::platform_default(),
             egfx_persistent_cache: None,
+            graphics_tap: None,
+            avc444: true,
         }
     }
 }
@@ -1675,6 +1683,22 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_egfx_persistent_cache(mut self, path: Option<PathBuf>) -> Self {
         self.channels.egfx_persistent_cache = path;
+        self
+    }
+
+    /// Sends the graphics pipeline's raw AVC420 stream and changed areas to `tap`.
+    ///
+    /// See [`ChannelConfig::graphics_tap`].
+    #[must_use]
+    pub fn with_graphics_tap(mut self, tap: Option<crate::graphics_tap::GraphicsTap>) -> Self {
+        self.channels.graphics_tap = tap;
+        self
+    }
+
+    /// Whether to advertise AVC444; see [`ChannelConfig::avc444`].
+    #[must_use]
+    pub fn with_avc444(mut self, enabled: bool) -> Self {
+        self.channels.avc444 = enabled;
         self
     }
 

@@ -28,7 +28,7 @@ use ironrdp_dvc::DvcChannelListener as _;
 use ironrdp_dvc::DvcMessageBatch;
 use ironrdp_dvc::pdu::SoftSyncTunnelType;
 use ironrdp_echo::client::EchoClient;
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::gcc::{ChannelName, ClientMonitorData, MONITOR_COUNT_MAX, Monitor, MonitorFlags};
@@ -2496,14 +2496,12 @@ fn build_connector(
     let _ = pnp_allowed;
 
     // The client-side compositor (ironrdp-egfx) holds the surface pixel state and
-    // the session drains it into the framebuffer, so the graphics pipeline's
-    // per-command notification callbacks are unused here. The graphics pipeline
-    // advertises the AVC capability sets only when the H.264 decoder starts, and AVC444
-    // only when it returns YUV planes. The decoder starts during the connection sequence
-    // and is awaited when the graphics channel opens, so a slow start does not delay
-    // connecting.
-    struct EgfxHandler;
-    impl GraphicsPipelineHandler for EgfxHandler {}
+    // the session drains it into the framebuffer; the handler only feeds the optional
+    // graphics tap. The graphics pipeline advertises the AVC capability sets only when
+    // the H.264 decoder starts, and AVC444 only when it returns YUV planes (and the config
+    // allows it). The decoder starts during the connection sequence and is awaited when the
+    // graphics channel opens, so a slow start does not delay connecting.
+    let egfx_handler = crate::graphics_tap::TapHandler::new(config.channels.graphics_tap.clone(), config.channels.avc444);
 
     let h264_decoders = config
         .channels
@@ -2521,7 +2519,7 @@ fn build_connector(
             RdpInputProtocolVersion::V300,
         ))
         .with_dynamic_channel({
-            let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
+            let mut egfx = GraphicsPipelineClient::new(Box::new(egfx_handler), h264_decoder);
             if let Some(decoders) = h264_decoders.cloned() {
                 egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
             }
