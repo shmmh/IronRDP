@@ -871,6 +871,8 @@ pub struct RDCleanPathConfig {
     pub url: Url,
     /// RDCleanPath authentication token (secret).
     pub auth_token: String,
+    /// Where reliable UDP goes when the proxy relays it (e.g. a local relay into a VPN).
+    pub udp_peer: Option<std::net::SocketAddr>,
 }
 
 /// Name-to-pipe mapping for a single DVC proxy channel.
@@ -1042,6 +1044,7 @@ pub struct ConfigBuilder {
     #[cfg(all(windows, feature = "vmconnect"))]
     vmconnect_current_user: bool,
     rdcleanpath_token: Option<String>,
+    rdcleanpath_udp_peer: Option<std::net::SocketAddr>,
     #[cfg(feature = "entra-auth")]
     entra_auth: Option<Arc<crate::entra::EntraAuthSession>>,
     #[cfg(all(feature = "gateway", feature = "entra-auth"))]
@@ -1754,6 +1757,13 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_rdcleanpath_token(mut self, token: impl Into<String>) -> Self {
         self.rdcleanpath_token = Some(token.into());
+        self
+    }
+
+    /// Lets an RDCleanPath connection bootstrap reliable UDP to `peer`, a relay the proxy
+    /// owner runs (the proxy itself carries only TCP).
+    pub fn with_rdcleanpath_udp_peer(mut self, peer: std::net::SocketAddr) -> Self {
+        self.rdcleanpath_udp_peer = Some(peer);
         self
     }
 
@@ -2628,6 +2638,7 @@ impl ConfigBuilder {
             TransportKind::RDCleanPath { url } => Transport::RDCleanPath(RDCleanPathConfig {
                 url,
                 auth_token: self.rdcleanpath_token.unwrap(),
+                udp_peer: self.rdcleanpath_udp_peer,
             }),
             #[cfg(windows)]
             TransportKind::NamedPipe { path } => Transport::NamedPipe { path },

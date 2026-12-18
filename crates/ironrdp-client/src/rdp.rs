@@ -3683,6 +3683,10 @@ async fn connect_rdcleanpath_transport(
         .host_str()
         .ok_or_else(|| ironrdp_connector::general_err!("host missing from the URL"))?;
     let port = rdcp.url.port_or_known_default().unwrap_or(443);
+    #[cfg(feature = "udp")]
+    let udp_peer = rdcp.udp_peer.filter(|_| config.udp_transport_enabled);
+    #[cfg(not(feature = "udp"))]
+    let udp_peer: Option<SocketAddr> = None;
 
     let socket = TcpStream::connect((hostname, port))
         .await
@@ -3708,7 +3712,7 @@ async fn connect_rdcleanpath_transport(
         rdpdr_factory,
         RdpdrDevicePolicy::ALLOW_ALL,
         true,
-        false,
+        udp_peer.is_some(),
         auto_reconnect_cookie,
     )?;
 
@@ -3733,14 +3737,15 @@ async fn connect_rdcleanpath_transport(
     )
     .await?;
 
-    let connection_result = ironrdp_tokio::connect_finalize(
+    let (connection_result, udp_tunnel) = finalize_with_udp(
         upgraded,
         connector,
         &mut framed,
         &mut network_client,
-        server_name,
         server_public_key,
-        config.kerberos_config.clone(),
+        config,
+        udp_peer,
+        config.certificate_validation_callback().cloned(),
     )
     .await?;
 
@@ -3748,7 +3753,7 @@ async fn connect_rdcleanpath_transport(
     let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(ws);
     let upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
 
-    Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+    Ok((connection_result, upgraded_framed, udp_tunnel))
 }
 
 // ── Shared security upgrade + finalize ────────────────────────────────────────
@@ -3837,6 +3842,45 @@ where
         .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
         .to_owned();
 
+    let (connection_result, udp_tunnel) = finalize_with_udp(
+        upgraded,
+        connector,
+        &mut upgraded_framed,
+        &mut ReqwestNetworkClient::new(),
+        server_public_key,
+        config,
+        udp_peer,
+        callback,
+    )
+    .await?;
+    Ok((connection_result, upgraded_framed, udp_tunnel))
+}
+
+/// Finishes the connection, bootstrapping reliable UDP to `udp_peer` when the server asks;
+/// a failed bootstrap stays on TCP.
+#[expect(clippy::too_many_arguments, reason = "connect_finalize's arguments plus the UDP peer")]
+async fn finalize_with_udp<S, N>(
+    upgraded: ironrdp_tokio::Upgraded,
+    connector: ironrdp_connector::ClientConnector,
+    framed: &mut ironrdp_tokio::Framed<S>,
+    network_client: &mut N,
+    server_public_key: Vec<u8>,
+    config: &Config,
+    #[cfg_attr(
+        not(feature = "udp"),
+        expect(unused_variables, reason = "used only when UDP support is compiled in")
+    )]
+    udp_peer: Option<SocketAddr>,
+    #[cfg_attr(
+        not(feature = "udp"),
+        expect(unused_variables, reason = "used only when UDP support is compiled in")
+    )]
+    callback: Option<ironrdp_tls::CertificateValidationCallback>,
+) -> ConnectorResult<(ConnectionOutcome, UdpTunnel)>
+where
+    S: ironrdp_tokio::FramedRead + FramedWrite,
+    N: ironrdp_tokio::NetworkClient,
+{
     #[cfg(feature = "udp")]
     if let Some(udp_peer) = udp_peer {
         let mut udp_state = UdpBootstrapState::default();
@@ -3853,8 +3897,8 @@ where
         let connection_result = ironrdp_tokio::connect_finalize_with_multitransport(
             upgraded,
             connector,
-            &mut upgraded_framed,
-            &mut ReqwestNetworkClient::new(),
+            framed,
+            network_client,
             (&config.destination).into(),
             server_public_key,
             config.kerberos_config.clone(),
@@ -3897,21 +3941,21 @@ where
             bootstrap: Some(udp_config),
             attempted_protocols: udp_state.attempted_protocols,
         };
-        return Ok((connection_result, upgraded_framed, udp_tunnel));
+        return Ok((connection_result, udp_tunnel));
     }
 
     let connection_result = ironrdp_tokio::connect_finalize(
         upgraded,
         connector,
-        &mut upgraded_framed,
-        &mut ReqwestNetworkClient::new(),
+        framed,
+        network_client,
         (&config.destination).into(),
         server_public_key,
         config.kerberos_config.clone(),
     )
     .await?;
 
-    Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+    Ok((connection_result, UdpTunnel::default()))
 }
 
 /// Validation callback that accepts the target certificate reported by a server redirection

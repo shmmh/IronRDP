@@ -1829,6 +1829,7 @@ impl RDCleanPathSettings {
                 Ok(Some(ActiveXTransport::RDCleanPath(RDCleanPathConfig {
                     url,
                     auth_token: token.clone(),
+                    udp_peer: None,
                 })))
             }
             _ => Err(Error::new(

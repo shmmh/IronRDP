@@ -408,6 +408,36 @@ impl GwClient {
         .await
     }
 
+    /// [`Self::connect_with_port_and_certificate_validation`] that also decides a gateway consent
+    /// message, as [`Self::connect_with_port_and_consent`] does.
+    pub async fn connect_with_port_certificate_validation_and_consent(
+        target: &GwConnectTarget,
+        client_name: &str,
+        server_port: u16,
+        certificate_validation: CertificateValidation,
+        certificate_validation_callback: Option<CertificateValidationCallback>,
+        consent_callback: &mut GwConsentCallback<'_>,
+    ) -> Result<(GwClient, core::net::SocketAddr), Error> {
+        if certificate_validation == CertificateValidation::DangerouslyAcceptInvalidCertificate
+            && certificate_validation_callback.is_some()
+        {
+            return Err(Error::new(
+                "certificate validation",
+                GwErrorKind::InvalidCertificateValidation,
+            ));
+        }
+
+        Self::connect_with_port_and_optional_consent(
+            target,
+            client_name,
+            server_port,
+            certificate_validation,
+            certificate_validation_callback,
+            Some(consent_callback),
+        )
+        .await
+    }
+
     async fn connect_with_port_and_optional_consent(
         target: &GwConnectTarget,
         client_name: &str,
