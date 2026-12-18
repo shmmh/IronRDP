@@ -162,7 +162,8 @@ pub struct CodecCapabilities {
 }
 
 impl CodecCapabilities {
-    fn from_capability_set(cap: &CapabilitySet) -> Self {
+    /// The codecs a capability set enables.
+    pub fn from_capability_set(cap: &CapabilitySet) -> Self {
         // Mirrors the server-side extraction logic
         match cap {
             CapabilitySet::V8 { flags } => Self {
@@ -251,6 +252,42 @@ pub struct BitmapUpdate {
 // Handler Trait
 // ============================================================================
 
+/// The capability sets [`GraphicsPipelineHandler::capabilities`] advertises by default: every
+/// version from 10.7 down to 10 with AVC444, then V8.1 (AVC420) and V8 (no AVC), all with a
+/// small cache.
+pub fn default_capabilities() -> Vec<CapabilitySet> {
+    vec![
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_6 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_5 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_4 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_3 {
+            flags: CapabilitiesV103Flags::empty(),
+        },
+        CapabilitySet::V10_2 {
+            flags: CapabilitiesV10Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V10_1,
+        CapabilitySet::V10 {
+            flags: CapabilitiesV10Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    ]
+}
+
 /// Handler trait for client-side EGFX events
 ///
 /// Implement this trait to receive decoded bitmap data and surface
@@ -273,37 +310,14 @@ pub trait GraphicsPipelineHandler: Send {
     ///
     /// [capability negotiation]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/31c6e2b1-335b-4a75-9454-bb2309958c21
     fn capabilities(&self) -> Vec<CapabilitySet> {
-        vec![
-            CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_6 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_5 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_4 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_3 {
-                flags: CapabilitiesV103Flags::empty(),
-            },
-            CapabilitySet::V10_2 {
-                flags: CapabilitiesV10Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V10_1,
-            CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::SMALL_CACHE,
-            },
-        ]
+        default_capabilities()
     }
+
+    /// Called with the raw H.264 stream of an AVC420 update, before it is decoded
+    ///
+    /// Lets the stream be forwarded as is (for example to a WebRTC peer). Called whether or not
+    /// a decoder is configured.
+    fn on_avc420(&mut self, _surface_id: u16, _stream: &Avc420BitmapStream<'_>) {}
 
     /// Called when the server confirms negotiated capabilities
     fn on_capabilities_confirmed(&mut self, _caps: &CapabilitySet) {}
@@ -1337,6 +1351,7 @@ impl GraphicsPipelineClient {
     fn decode_avc420(&mut self, surface_id: u16, dest_rect: &ExclusiveRectangle, bitmap_data: &[u8]) -> PduResult<()> {
         let mut cursor = ReadCursor::new(bitmap_data);
         let stream = Avc420BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
+        self.handler.on_avc420(surface_id, &stream);
 
         let Some(decoder) = self.surface_h264_decoder(surface_id)? else {
             debug!("No H.264 decoder configured, skipping AVC420 frame");
@@ -3989,5 +4004,60 @@ mod tests {
         assert_eq!(ack.frame_id, 7);
         assert_eq!(ack.total_frames_decoded, 4);
         assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
+    }
+
+    /// Records the raw AVC420 streams handed to [`GraphicsPipelineHandler::on_avc420`].
+    struct TappingHandler {
+        streams: Arc<Mutex<Vec<(u16, Vec<ExclusiveRectangle>, Vec<u8>)>>>,
+    }
+
+    impl GraphicsPipelineHandler for TappingHandler {
+        fn on_avc420(&mut self, surface_id: u16, stream: &Avc420BitmapStream<'_>) {
+            self.streams
+                .lock()
+                .expect("streams lock")
+                .push((surface_id, stream.rectangles.clone(), stream.data.to_vec()));
+        }
+    }
+
+    #[test]
+    fn avc420_stream_reaches_the_handler_without_a_decoder() {
+        let streams = Arc::new(Mutex::new(Vec::new()));
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(TappingHandler {
+                streams: Arc::clone(&streams),
+            }),
+            None,
+        );
+        let region = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        client
+            .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+                surface_id: 3,
+                codec_id: Codec1Type::Avc420,
+                pixel_format: PixelFormat::XRgb,
+                destination_rectangle: region.clone(),
+                bitmap_data: encode_avc420_wire(core::slice::from_ref(&region)),
+            }))
+            .expect("tap avc420");
+
+        let streams = streams.lock().expect("streams lock");
+        assert_eq!(*streams, vec![(3, vec![region], vec![0u8])]);
+    }
+
+    #[test]
+    fn default_capabilities_offer_avc420_without_avc444_only_in_v8_1() {
+        let avc420_only: Vec<_> = default_capabilities()
+            .into_iter()
+            .filter(|cap| {
+                let codecs = CodecCapabilities::from_capability_set(cap);
+                codecs.avc420 && !codecs.avc444
+            })
+            .collect();
+        assert!(matches!(avc420_only.as_slice(), [CapabilitySet::V8_1 { .. }]));
     }
 }
