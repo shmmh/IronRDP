@@ -12,6 +12,7 @@ mod entra;
 mod license_exchange;
 #[cfg(feature = "remote-guard")]
 mod remote_guard;
+mod restricted_admin;
 mod server_core_data;
 
 #[expect(

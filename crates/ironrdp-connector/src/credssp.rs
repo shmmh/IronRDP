@@ -158,7 +158,7 @@ impl CredsspSequence {
             server_name,
             server_public_key,
             auth,
-            false,
+            Delegation::Credentials,
         )
     }
 
@@ -179,7 +179,7 @@ impl CredsspSequence {
             server_name,
             server_public_key,
             auth,
-            connector.remote_guard_enabled(),
+            Delegation::for_connector(connector)?,
         )?;
         #[cfg(feature = "remote-guard")]
         if let Some(names) = connector.remote_guard_ntlm() {
@@ -244,8 +244,9 @@ impl CredsspSequence {
         server_name: ServerName,
         server_public_key: Vec<u8>,
         auth: CredsspAuth,
-        remote_guard: bool,
+        delegation: Delegation,
     ) -> ConnectorResult<(Self, credssp::TsRequest)> {
+        let remote_guard = delegation == Delegation::RemoteGuard;
         if remote_guard
             && !matches!(
                 &auth,
@@ -274,8 +275,7 @@ impl CredsspSequence {
                 Some(config) => {
                     let cert: Certificate = picky_asn1_der::from_bytes(&config.certificate)
                         .map_err(|_e| general_err!("can't parse certificate"))?;
-                    let key = PrivateKey::from_pkcs1(&config.private_key)
-                        .map_err(|_e| general_err!("can't parse private key"))?;
+                    let (private_key, scard_type) = smart_card_key(config, pin)?;
                     let identity = sspi::SmartCardIdentity {
                         username: extract_user_principal_name(&cert)
                             .or_else(|| extract_user_name(&cert))
@@ -286,10 +286,8 @@ impl CredsspSequence {
                         container_name: Some(config.container_name.clone()),
                         csp_name: config.csp_name.clone(),
                         pin: pin.as_bytes().to_vec().into(),
-                        private_key: Some(key.into()),
-                        scard_type: sspi::SmartCardType::Emulated {
-                            scard_pin: Secret::new(pin.as_bytes().to_vec()),
-                        },
+                        private_key,
+                        scard_type,
                     };
                     sspi::Credentials::SmartCard(Box::new(identity))
                 }
@@ -322,7 +320,11 @@ impl CredsspSequence {
             }
         };
 
-        let mode = credssp::CredSspMode::WithCredentials;
+        // Restricted Admin authenticates normally but delegates empty credentials.
+        let mode = match delegation {
+            Delegation::RestrictedAdmin => credssp::CredSspMode::CredentialLess,
+            Delegation::Credentials | Delegation::RemoteGuard => credssp::CredSspMode::WithCredentials,
+        };
         #[cfg(feature = "remote-guard")]
         let mode = if remote_guard {
             credssp::CredSspMode::RemoteGuard
@@ -420,6 +422,46 @@ impl CredsspSequence {
 
         Ok(size)
     }
+}
+
+/// What the client delegates to the server after authenticating.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delegation {
+    Credentials,
+    /// Remote Credential Guard: Kerberos redirected back to the client.
+    RemoteGuard,
+    /// Restricted Admin: nothing; the session acts as the server's own account.
+    RestrictedAdmin,
+}
+
+impl Delegation {
+    fn for_connector(connector: &crate::ClientConnector) -> ConnectorResult<Self> {
+        match (connector.remote_guard_enabled(), connector.restricted_admin_enabled()) {
+            (true, true) => Err(general_err!("Restricted Admin and RCG are mutually exclusive")),
+            (true, false) => Ok(Self::RemoteGuard),
+            (false, true) => Ok(Self::RestrictedAdmin),
+            (false, false) => Ok(Self::Credentials),
+        }
+    }
+}
+
+/// The key source: the real card behind a PKCS#11 module, or an emulated card holding the key.
+fn smart_card_key(
+    config: &crate::SmartCardIdentity,
+    pin: &str,
+) -> ConnectorResult<(Option<sspi::SecretPrivateKey>, sspi::SmartCardType)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(module) = &config.pkcs11_module {
+        let scard_type = sspi::SmartCardType::SystemProvided {
+            pkcs11_module_path: module.clone(),
+        };
+        return Ok((None, scard_type));
+    }
+    let key = PrivateKey::from_pkcs1(&config.private_key).map_err(|_e| general_err!("can't parse private key"))?;
+    let scard_type = sspi::SmartCardType::Emulated {
+        scard_pin: Secret::new(pin.as_bytes().to_vec()),
+    };
+    Ok((Some(key.into()), scard_type))
 }
 
 fn extract_user_name(cert: &Certificate) -> Option<String> {

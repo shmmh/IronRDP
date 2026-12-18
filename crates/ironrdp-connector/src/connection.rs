@@ -469,6 +469,8 @@ pub struct ClientConnector {
     network_characteristics: Option<NetworkCharacteristics>,
     remote_guard: bool,
     remote_guard_ready: bool,
+    /// Restricted Admin: NLA without delegating credentials to the server.
+    restricted_admin: bool,
     // None disables NTLM; Some(None) binds it to the configured identity.
     #[cfg(feature = "remote-guard")]
     remote_guard_ntlm: Option<Option<sspi::rcg::NtlmRedirectionNames>>,
@@ -500,6 +502,7 @@ impl ClientConnector {
             network_characteristics: None,
             remote_guard: false,
             remote_guard_ready: false,
+            restricted_admin: false,
             #[cfg(feature = "remote-guard")]
             remote_guard_ntlm: None,
             #[cfg(feature = "remote-guard")]
@@ -544,6 +547,28 @@ impl ClientConnector {
         Ok(written)
     }
 
+    /// Enables Restricted Admin mode (MS-RDPBCGR 2.2.1.1.1, MS-CSSP 2.2.1.2.1).
+    ///
+    /// CredSSP authenticates as usual, then sends empty credentials, so the session runs as the
+    /// server's machine account on the network. The server must confirm support.
+    pub fn with_restricted_admin(mut self) -> ConnectorResult<Self> {
+        if !matches!(self.state, ClientConnectorState::ConnectionInitiationSendRequest)
+            || self.remote_guard
+            || self.entra_auth
+            || !self.config.enable_credssp
+        {
+            return Err(general_err!(
+                "Restricted Admin requires a fresh CredSSP connection without RCG or Entra"
+            ));
+        }
+        self.restricted_admin = true;
+        Ok(self)
+    }
+
+    pub fn restricted_admin_enabled(&self) -> bool {
+        self.restricted_admin
+    }
+
     /// Enables experimental, Kerberos-only Remote Credential Guard.
     ///
     /// Supply all other dynamic channels in `drdynvc`; do not attach a second DRDYNVC carrier.
@@ -552,6 +577,7 @@ impl ClientConnector {
     pub fn with_remote_guard(mut self, drdynvc: ironrdp_dvc::DrdynvcClient) -> ConnectorResult<Self> {
         if !matches!(self.state, ClientConnectorState::ConnectionInitiationSendRequest)
             || self.remote_guard
+            || self.restricted_admin
             || self.entra_auth
             || !self.config.enable_credssp
             || self.auto_reconnect_cookie.is_some()
@@ -780,6 +806,12 @@ impl ClientConnector {
             }
             return Ok(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX);
         }
+        if self.restricted_admin {
+            if !self.config.enable_credssp || self.entra_auth {
+                return Err(general_err!("Restricted Admin requires CredSSP"));
+            }
+            return Ok(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX);
+        }
         if self.entra_auth {
             return Ok(nego::SecurityProtocol::RDSAAD);
         }
@@ -815,11 +847,13 @@ impl ClientConnector {
         security_protocol: nego::SecurityProtocol,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
-        if self.remote_guard
+        if (self.remote_guard || self.restricted_admin)
             && (security_protocol.is_empty()
                 || !(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX).contains(security_protocol))
         {
-            return Err(general_err!("RCG cannot negotiate without CredSSP"));
+            return Err(general_err!(
+                "RCG and Restricted Admin cannot negotiate without CredSSP"
+            ));
         }
         let connection_request = nego::ConnectionRequest {
             nego_data: if self.load_balance_info.is_none() {
@@ -834,6 +868,8 @@ impl ClientConnector {
             },
             flags: if self.remote_guard {
                 nego::RequestFlags::REDIRECTED_AUTHENTICATION_MODE_REQUIRED
+            } else if self.restricted_admin {
+                nego::RequestFlags::RESTRICTED_ADMIN_MODE_REQUIRED
             } else {
                 nego::RequestFlags::empty()
             },
@@ -1633,6 +1669,19 @@ impl Sequence for ClientConnector {
                     return Err(general_err!("server did not confirm Kerberos RCG with CredSSP"));
                 }
 
+                if self.restricted_admin
+                    && (!flags.contains(nego::ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED)
+                        || !matches!(
+                            selected_protocol,
+                            nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX
+                        ))
+                {
+                    return Err(reason_err!(
+                        "Initiation",
+                        "the server does not support Restricted Admin mode",
+                    ));
+                }
+
                 (
                     Written::Nothing,
                     ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol },
@@ -1842,7 +1891,7 @@ impl Sequence for ClientConnector {
                     self.auto_reconnect_cookie.as_ref(),
                     self.redirection_password_cookie.as_deref(),
                     self.entra_auth,
-                    self.remote_guard,
+                    self.remote_guard || self.restricted_admin,
                 );
 
                 debug!(message = ?client_info, "Send");
@@ -2345,7 +2394,7 @@ fn create_client_info_pdu(
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
     password_cookie: Option<&[u8]>,
     entra_auth: bool,
-    remote_guard: bool,
+    withholds_secrets: bool,
 ) -> rdp::ClientInfoPdu {
     use ironrdp_pdu::rdp::ClientInfoPdu;
     use ironrdp_pdu::rdp::client_info::{
@@ -2373,7 +2422,7 @@ fn create_client_info_pdu(
         flags |= ClientInfoFlags::AUTOLOGON;
     }
 
-    if !entra_auth && !remote_guard && matches!(&config.credentials, crate::Credentials::SmartCard { .. }) {
+    if !entra_auth && !withholds_secrets && matches!(&config.credentials, crate::Credentials::SmartCard { .. }) {
         flags |= ClientInfoFlags::PASSWORD_IS_SC_PIN;
     }
 
@@ -2413,16 +2462,16 @@ fn create_client_info_pdu(
     let client_info = ClientInfo {
         credentials: Credentials {
             username: config.credentials.username().unwrap_or("").to_owned(),
-            password: if entra_auth || remote_guard {
+            password: if entra_auth || withholds_secrets {
                 String::new()
             } else {
                 config.credentials.secret().to_owned()
             },
             domain: config.domain.clone(),
         },
-        // A smart card, Entra, or Remote Credential Guard logon never sends a redirection password cookie.
+        // Smart card, Entra, RCG and Restricted Admin logons never send a redirection password cookie.
         password_cookie: password_cookie
-            .filter(|_| !entra_auth && !remote_guard && !flags.contains(ClientInfoFlags::PASSWORD_IS_SC_PIN))
+            .filter(|_| !entra_auth && !withholds_secrets && !flags.contains(ClientInfoFlags::PASSWORD_IS_SC_PIN))
             .map(|cookie| PasswordCookie(cookie.to_vec())),
         code_page: 0, // ignored if the keyboardLayout field of the Client Core Data is set to zero
         flags,

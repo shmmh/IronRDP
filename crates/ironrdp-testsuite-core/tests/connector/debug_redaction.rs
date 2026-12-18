@@ -34,6 +34,7 @@ fn smart_card_identity_debug_redacts_certificate_and_private_key() {
         container_name: "Container".to_owned(),
         csp_name: "CSP".to_owned(),
         private_key: b"keysecret".to_vec(),
+        pkcs11_module: None,
     };
 
     let rendered = format!("{identity:?}");

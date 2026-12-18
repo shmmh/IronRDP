@@ -127,6 +127,10 @@ pub struct SmartCardIdentity {
     ///
     /// INVARIANT: `Debug` output reports only `private_key.len()`, never raw bytes.
     pub private_key: Vec<u8>,
+    /// PKCS#11 module of a real card (e.g. OpenSC); `None` emulates the card with `private_key`.
+    ///
+    /// With a module, `reader_name` must match the slot description and `private_key` is unused.
+    pub pkcs11_module: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for SmartCardIdentity {
@@ -137,6 +141,7 @@ impl fmt::Debug for SmartCardIdentity {
             .field("container_name", &self.container_name)
             .field("csp_name", &self.csp_name)
             .field("private_key_len", &self.private_key.len())
+            .field("pkcs11_module", &self.pkcs11_module)
             .finish()
     }
 }
